@@ -4,7 +4,7 @@
 copyright©2026 โรงเรียนบ้านโคกน้อย
 
 ความสามารถ
- - ตั้งเวลาละเอียดถึงวินาที (HH:MM:SS)
+ - ตั้งเวลาละเอียดถึงวินาที แบบ 3 ช่อง (ชม. : นาที : วินาที) กันพิมพ์ผิด
  - เลือกวันที่ให้ออดดังได้ทีละรายการ (จ. อ. พ. พฤ. ศ. ส. อา.)
  - มีตารางเวลาได้หลายชุด (เช่น วันปกติ / วันสอบ) สลับชุดที่ใช้งานได้
  - ปรับระดับเสียงได้ และแก้ไขรายการเวลาได้โดยไม่ต้องลบก่อน
@@ -419,6 +419,166 @@ def tick_clock():
 
 
 # ---------------------------------------------------------------------------
+# ช่องกรอกเวลาแบบ 3 ช่อง (ชั่วโมง : นาที : วินาที)
+#  - เครื่องหมาย ":" ใส่ไว้ให้แล้ว ผู้ใช้ไม่ต้องพิมพ์
+#  - แต่ละช่องรับเฉพาะตัวเลข 2 หลัก และไม่เกินค่าสูงสุด (23 / 59 / 59)
+#  - พิมพ์ครบ 2 หลักแล้วเลื่อนไปช่องถัดไปเอง, พิมพ์ ":" หรือ "." ก็ข้ามช่องได้
+#  - ลูกศรขึ้น/ลง หรือหมุนลูกกลิ้งเมาส์ เพื่อเพิ่ม/ลดค่า
+#  - วางข้อความเวลา เช่น "08:30:00" หรือ "8.30" ลงช่องใดก็ได้ จะแยกให้อัตโนมัติ
+# ---------------------------------------------------------------------------
+class TimeInput(ctk.CTkFrame):
+    LIMITS = (23, 59, 59)
+
+    def __init__(self, master, value="08:00:00", on_enter=None, **kw):
+        super().__init__(master, fg_color="transparent", **kw)
+        self.on_enter = on_enter
+        self.fields = []
+        self._auto = None     # ช่องที่เพิ่งถูกเลื่อนมาให้อัตโนมัติ (ยังไม่ได้พิมพ์อะไร)
+        for i, mx in enumerate(self.LIMITS):
+            if i:
+                ctk.CTkLabel(self, text=":", font=F(18, True), width=8).pack(side="left", padx=1)
+            e = ctk.CTkEntry(self, width=44, font=F(16), justify="center")
+            e.pack(side="left")
+            vcmd = (self.register(lambda p, mx=mx: self._valid(p, mx)), "%P")
+            e._entry.configure(validate="key", validatecommand=vcmd)
+            e._entry.bind("<KeyPress>", lambda ev, i=i: self._on_key(ev, i))
+            e._entry.bind("<FocusIn>", lambda ev, i=i: self._select(i))
+            e._entry.bind("<FocusOut>", lambda ev, i=i: self._pad(i))
+            e._entry.bind("<MouseWheel>", lambda ev, i=i: self._step(i, 1 if ev.delta > 0 else -1))
+            e._entry.bind("<Button-4>", lambda ev, i=i: self._step(i, 1))     # Linux
+            e._entry.bind("<Button-5>", lambda ev, i=i: self._step(i, -1))
+            e._entry.bind("<<Paste>>", lambda ev, i=i: self._paste())
+            self.fields.append(e)
+        self.set(value)
+
+    # ---- ตรวจทุกครั้งที่พิมพ์: ตัวเลขเท่านั้น, ไม่เกิน 2 หลัก, ไม่เกินค่าสูงสุด
+    @staticmethod
+    def _valid(proposed, mx):
+        if proposed == "":
+            return True
+        return proposed.isdigit() and len(proposed) <= 2 and int(proposed) <= mx
+
+    def _text(self, i):
+        return self.fields[i].get().strip()
+
+    def _put(self, i, value):
+        e = self.fields[i]._entry
+        e.configure(validate="none")
+        e.delete(0, "end")
+        e.insert(0, f"{value:02d}")
+        e.configure(validate="key")
+
+    def _select(self, i):
+        self.fields[i]._entry.after(1, lambda: self.fields[i]._entry.select_range(0, "end"))
+
+    def _pad(self, i):
+        t = self._text(i)
+        self._put(i, int(t) if t.isdigit() else 0)
+
+    def _focus(self, i):
+        self.fields[i]._entry.focus_set()
+
+    def _step(self, i, d):
+        t = self._text(i)
+        v = (int(t) if t.isdigit() else 0) + d
+        mx = self.LIMITS[i]
+        self._put(i, v % (mx + 1))
+        self._select(i)
+        return "break"
+
+    def _on_key(self, ev, i):
+        k = ev.keysym
+        if ev.char in (":", ".", " ", ",", ";"):           # คนชินพิมพ์ ":" -> ข้ามไปช่องถัดไปแทน
+            # ถ้าโปรแกรมเพิ่งเลื่อนมาช่องนี้ให้เอง (เช่นพิมพ์ "08:30") -> ไม่ต้องข้ามซ้ำ
+            if self._auto == i:
+                self._auto = None
+            elif i < 2:
+                self._auto = None
+                self._focus(i + 1)
+            return "break"
+        if k == "Up":
+            return self._step(i, 1)
+        if k == "Down":
+            return self._step(i, -1)
+        if k in ("Return", "KP_Enter"):
+            self._pad(i)
+            if self.on_enter:
+                self.on_enter()
+            return "break"
+        e = self.fields[i]._entry
+        if k == "BackSpace" and self._text(i) == "" and i > 0:
+            self._focus(i - 1)
+            return "break"
+        if k == "Left" and e.index("insert") == 0 and i > 0:
+            self._focus(i - 1)
+            return "break"
+        if k == "Right" and e.index("insert") >= len(self._text(i)) and i < 2:
+            self._focus(i + 1)
+            return "break"
+        if ev.char.isdigit():
+            self._auto = None
+            t = self._text(i)
+            selected = e.selection_present()
+            # ช่องเต็มอยู่แล้วและไม่ได้เลือกข้อความ -> เริ่มพิมพ์ใหม่ทับ
+            if len(t) == 2 and not selected:
+                e.configure(validate="none")
+                e.delete(0, "end")
+                e.configure(validate="key")
+            # หลักที่ 2 ทำให้เกินค่าสูงสุด (เช่น ชั่วโมง "2" แล้วพิมพ์ "5") -> ย้ายตัวเลขไปช่องถัดไป
+            elif len(t) == 1 and not selected and int(t + ev.char) > self.LIMITS[i] and i < 2:
+                self._pad(i)
+                nxt = self.fields[i + 1]._entry
+                self._focus(i + 1)
+                self._auto = i + 1
+                nxt.configure(validate="none")
+                nxt.delete(0, "end")
+                nxt.insert(0, ev.char)
+                nxt.configure(validate="key")
+                self.after_idle(lambda: self._maybe_advance(i + 1))
+                return "break"
+            # หลังตัวเลขถูกใส่ลงช่องแล้ว ค่อยตัดสินใจว่าจะเลื่อนไปช่องถัดไปหรือไม่
+            self.after_idle(lambda: self._maybe_advance(i))
+        return None
+
+    def _maybe_advance(self, i):
+        # พิมพ์ครบ 2 หลัก หรือหลักแรกเป็นหลักสิบไม่ได้ (ชั่วโมง 3-9, นาที/วินาที 6-9) -> ไปช่องถัดไป
+        if i >= 2:
+            return
+        t = self._text(i)
+        if not t.isdigit():
+            return
+        if len(t) == 2 or int(t) > self.LIMITS[i] // 10:
+            self._focus(i + 1)
+            self._auto = i + 1
+
+    def _paste(self):
+        try:
+            clip = self.clipboard_get()
+        except Exception:
+            return "break"
+        t = normalize_time(clip)
+        if t:
+            self.set(t)
+        return "break"
+
+    # ---- ใช้งานจากภายนอก
+    def get(self):
+        parts = []
+        for i in range(3):
+            t = self._text(i)
+            parts.append(int(t) if t.isdigit() else 0)
+        return "{:02d}:{:02d}:{:02d}".format(*parts)
+
+    def set(self, value):
+        t = normalize_time(value) or "08:00:00"
+        for i, part in enumerate(t.split(":")):
+            self._put(i, int(part))
+
+    def focus_hour(self):
+        self._focus(0)
+
+
+# ---------------------------------------------------------------------------
 # ชุดตาราง
 # ---------------------------------------------------------------------------
 def refresh_profile_menu():
@@ -577,7 +737,7 @@ def save_entry():
     global editing_entry
     new_time = normalize_time(entry_time.get())
     if not new_time:
-        messagebox.showerror("ข้อผิดพลาด", "กรุณากรอกเวลาให้ถูกต้อง (HH:MM:SS) เช่น 08:30:00")
+        messagebox.showerror("ข้อผิดพลาด", "กรุณากรอกเวลาให้ถูกต้อง เช่น 08 : 30 : 00")
         return
 
     days = selected_days()
@@ -623,8 +783,7 @@ def save_entry():
 def start_edit(entry):
     global editing_entry
     editing_entry = entry
-    entry_time.delete(0, "end")
-    entry_time.insert(0, entry["time"])
+    entry_time.set(entry["time"])
     files = get_sound_files()
     if entry["sound"] not in files:
         files = [entry["sound"]] + [f for f in files if f != NO_SOUND]
@@ -640,8 +799,7 @@ def start_edit(entry):
 def cancel_edit():
     global editing_entry
     editing_entry = None
-    entry_time.delete(0, "end")
-    entry_time.insert(0, "08:00:00")
+    entry_time.set("08:00:00")
     set_days(WEEKDAYS)
     btn_add.configure(text="+ เพิ่มเวลา", fg_color=default_btn_color, hover_color=default_btn_hover)
     btn_cancel.grid_remove()
@@ -782,17 +940,15 @@ frame_input = ctk.CTkFrame(root)
 frame_input.pack(pady=4, padx=20, fill="x")
 frame_input.grid_columnconfigure(3, weight=1)
 
-ctk.CTkLabel(frame_input, text="เวลา (HH:MM:SS)", font=F(14)).grid(row=0, column=0, padx=10, pady=(8, 0), sticky="w")
+ctk.CTkLabel(frame_input, text="เวลา (ชม. : นาที : วินาที)", font=F(13)).grid(row=0, column=0, padx=10, pady=(8, 0), sticky="w")
 ctk.CTkLabel(frame_input, text="ไฟล์เสียง", font=F(14)).grid(row=0, column=1, padx=10, pady=(8, 0), sticky="w")
 label_mode = ctk.CTkLabel(frame_input, text="", font=F(13, True), text_color="#8E44AD")
 label_mode.grid(row=0, column=2, columnspan=2, padx=10, pady=(8, 0), sticky="w")
 
-entry_time = ctk.CTkEntry(frame_input, width=110, font=F(16), justify="center")
-entry_time.insert(0, "08:00:00")
+entry_time = TimeInput(frame_input, "08:00:00", on_enter=lambda: save_entry())
 entry_time.grid(row=1, column=0, padx=10, pady=6)
-entry_time.bind("<Return>", lambda e: save_entry())
 
-combo_sound = ctk.CTkComboBox(frame_input, width=180, font=F(14), dropdown_font=F(14))
+combo_sound = ctk.CTkComboBox(frame_input, width=165, font=F(14), dropdown_font=F(14))
 combo_sound.grid(row=1, column=1, padx=10, pady=6)
 
 btn_add = ctk.CTkButton(frame_input, text="+ เพิ่มเวลา", font=F(14, True), width=110, command=save_entry)
