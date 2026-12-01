@@ -14,6 +14,7 @@ import android.os.Build
 object Scheduler {
     const val EXTRA_SOUND = "sound"
     const val EXTRA_AT = "at"
+    const val EXTRA_NAME = "name"
 
     fun scheduleNext(ctx: Context, afterMillis: Long = System.currentTimeMillis()) {
         val am = ctx.getSystemService(AlarmManager::class.java) ?: return
@@ -33,6 +34,7 @@ object Scheduler {
         }
 
         intent.putExtra(EXTRA_SOUND, next.second.sound)
+        intent.putExtra(EXTRA_NAME, next.second.title())
         intent.putExtra(EXTRA_AT, next.first)
         val pi = PendingIntent.getBroadcast(
             ctx, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE

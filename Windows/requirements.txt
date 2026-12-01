@@ -1,3 +1,6 @@
 customtkinter==5.2.2
 pygame==2.6.1
+pystray==0.19.5
+pillow
+mutagen
 pyinstaller

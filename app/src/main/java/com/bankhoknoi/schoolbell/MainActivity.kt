@@ -67,6 +67,14 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) addSoundFile(uri)
     }
 
+    private val exportDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) writeExport(uri)
+    }
+
+    private val importDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) readImport(uri)
+    }
+
     private val ticker = object : Runnable {
         override fun run() {
             updateClock()
@@ -96,6 +104,12 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnAdd).setOnClickListener { showEntryDialog(null) }
         findViewById<MaterialButton>(R.id.btnStop).setOnClickListener { BellService.stop(this) }
         findViewById<MaterialButton>(R.id.btnSounds).setOnClickListener { showSoundsDialog() }
+        findViewById<MaterialButton>(R.id.btnExport).setOnClickListener {
+            exportDoc.launch("ตารางออด-" + SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) + ".json")
+        }
+        findViewById<MaterialButton>(R.id.btnImport).setOnClickListener {
+            importDoc.launch(arrayOf("application/json", "text/plain", "application/octet-stream", "*/*"))
+        }
         findViewById<MaterialButton>(R.id.btnNewProfile).setOnClickListener { newProfile() }
         findViewById<MaterialButton>(R.id.btnRenameProfile).setOnClickListener { renameProfile() }
         findViewById<MaterialButton>(R.id.btnDeleteProfile).setOnClickListener { deleteProfile() }
@@ -182,7 +196,7 @@ class MainActivity : AppCompatActivity() {
                 sameDay(c, tomorrow) -> "พรุ่งนี้"
                 else -> "วัน" + BellData.DAY_FULL[BellData.dayIndex(c)]
             }
-            "ออดครั้งถัดไป: $dayLabel ${next.second.time}"
+            "ออดครั้งถัดไป: $dayLabel ${next.second.title()}"
         }
     }
 
@@ -215,12 +229,13 @@ class MainActivity : AppCompatActivity() {
                 ).apply { topMargin = dp(8) }
             }
             card.addView(TextView(this).apply {
-                text = "${e.time}     วัน: ${BellData.daysText(e.days)}"
+                text = "${e.title()}     วัน: ${BellData.daysText(e.days)}"
                 textSize = 18f
                 setTypeface(typeface, Typeface.BOLD)
             })
             card.addView(TextView(this).apply {
-                text = "เสียง: " + data.soundName(e.sound) + if (ok) "" else "  (ใช้ไม่ได้)"
+                text = "เสียง: " + data.soundName(e.sound) +
+                    if (ok) "  (ยาว ${SoundInfo.text(this@MainActivity, e.sound)})" else "  (ใช้ไม่ได้)"
                 textSize = 14f
                 setTextColor(if (ok) Color.DKGRAY else Color.RED)
             })
@@ -228,7 +243,7 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END
             }
-            row.addView(smallButton("ลองฟัง", "#43A047") { BellService.play(this, e.sound) })
+            row.addView(smallButton("ลองฟัง", "#43A047") { BellService.play(this, e.sound, e.title()) })
             row.addView(smallButton("แก้ไข", "#8E24AA") { showEntryDialog(e) })
             row.addView(smallButton("ลบ", "#E53935") { deleteEntry(e) })
             card.addView(row)
@@ -253,6 +268,15 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), 0)
         }
+
+        // ชื่อรายการ
+        box.addView(label("ชื่อ (ไม่บังคับ)"))
+        val etName = EditText(this).apply {
+            hint = "เช่น เข้าแถว, คาบ 1, พักกลางวัน"
+            isSingleLine = true
+            setText(editing?.name ?: "")
+        }
+        box.addView(etName)
 
         // เวลา HH : MM : SS
         val init = (editing?.time ?: "08:00:00").split(":").map { it.toInt() }
@@ -309,7 +333,8 @@ class MainActivity : AppCompatActivity() {
         box.addView(label("เสียงออด"))
         val sounds = data.allSounds()
         val spSound = Spinner(this)
-        spSound.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, sounds.map { it.name })
+        spSound.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+            sounds.map { "${it.name}  (${SoundInfo.text(this, it.ref)})" })
         val idx = sounds.indexOfFirst { it.ref == editing?.sound }
         if (idx >= 0) spSound.setSelection(idx)
         box.addView(spSound)
@@ -330,6 +355,7 @@ class MainActivity : AppCompatActivity() {
                 val time = BellData.formatTime(npH.value, npM.value, npS.value)
                 val days = dayChips.indices.filter { dayChips[it].isChecked }.toMutableList()
                 val sound = sounds[spSound.selectedItemPosition].ref
+                val name = etName.text.toString().trim().take(60)
                 if (days.isEmpty()) {
                     toast("กรุณาเลือกวันที่ให้ออดดังอย่างน้อย 1 วัน"); return@setOnClickListener
                 }
@@ -342,9 +368,9 @@ class MainActivity : AppCompatActivity() {
                     return@setOnClickListener
                 }
                 if (editing != null) {
-                    editing.time = time; editing.days = days; editing.sound = sound
+                    editing.time = time; editing.days = days; editing.sound = sound; editing.name = name
                 } else {
-                    data.entries().add(BellEntry(time, sound, days))
+                    data.entries().add(BellEntry(time, sound, days, name))
                 }
                 commit()
                 dlg.dismiss()
@@ -363,7 +389,7 @@ class MainActivity : AppCompatActivity() {
     private fun deleteEntry(e: BellEntry) {
         AlertDialog.Builder(this)
             .setTitle("ยืนยันการลบ")
-            .setMessage("ลบเวลา ${e.time} (${BellData.daysText(e.days)}) ?")
+            .setMessage("ลบเวลา ${e.title()} (${BellData.daysText(e.days)}) ?")
             .setPositiveButton("ลบ") { _, _ -> data.entries().remove(e); commit() }
             .setNegativeButton("ยกเลิก", null)
             .show()
@@ -486,6 +512,73 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {}
                 commit()
             }
+            .setNegativeButton("ยกเลิก", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------ ส่งออก / นำเข้า
+    private fun writeExport(uri: Uri) {
+        try {
+            contentResolver.openOutputStream(uri, "wt")?.use { it.write(data.toPortableJson().toByteArray(Charsets.UTF_8)) }
+                ?: throw IllegalStateException("เปิดไฟล์ไม่ได้")
+        } catch (e: Exception) {
+            toast("ส่งออกไม่สำเร็จ: ${e.message}"); return
+        }
+        val n = data.profiles.values.sumOf { it.size }
+        val files = data.profiles.values.flatten().map { data.portableSound(it.sound) }.toSortedSet()
+        AlertDialog.Builder(this)
+            .setTitle("ส่งออกแล้ว")
+            .setMessage(
+                "บันทึกตาราง ${data.profiles.size} ชุด $n รายการแล้ว\n\n" +
+                    "นำไฟล์นี้ไปกด \"นำเข้าตาราง\" ในเครื่องอื่นหรือในโปรแกรม Windows ได้\n\n" +
+                    "ไฟล์เสียงที่ใช้ (ถ้าเป็นเพลงของตัวเอง ต้องคัดลอกไปด้วย):\n" + files.joinToString(", ")
+            )
+            .setPositiveButton("ตกลง", null)
+            .show()
+    }
+
+    private fun readImport(uri: Uri) {
+        val result = try {
+            val text = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                ?: throw IllegalStateException("เปิดไฟล์ไม่ได้")
+            data.parsePortable(text.removePrefix("\uFEFF"))
+        } catch (e: Exception) {
+            AlertDialog.Builder(this).setTitle("นำเข้าไม่สำเร็จ")
+                .setMessage("อ่านไฟล์ไม่ได้ หรือไม่ใช่ไฟล์ตารางออด").setPositiveButton("ตกลง", null).show()
+            return
+        }
+        val n = result.profiles.values.sumOf { it.size }
+        if (n == 0) { toast("ไฟล์นี้ไม่มีรายการเวลา"); return }
+
+        fun finish(replace: Boolean) {
+            if (replace) {
+                data.profiles.clear()
+                data.profiles.putAll(result.profiles)
+                data.active = result.active ?: data.profiles.keys.first()
+            } else {
+                for ((name, list) in result.profiles) {
+                    var nm = name
+                    var i = 2
+                    while (nm in data.profiles) nm = "$name (${i++})"
+                    data.profiles[nm] = list
+                }
+            }
+            commit()
+            val msg = StringBuilder("นำเข้า $n รายการแล้ว")
+            if (result.missingSounds.isNotEmpty()) msg.append(
+                "\n\nไม่พบไฟล์เสียงเหล่านี้ในแอป จึงใช้ \"ออดโรงเรียน\" แทน:\n" +
+                    result.missingSounds.joinToString("\n") +
+                    "\n\nเพิ่มไฟล์ได้ที่ \"จัดการไฟล์เสียง\" แล้วกด แก้ไข ที่รายการนั้น"
+            )
+            if (result.skipped > 0) msg.append("\n\nข้ามรายการที่รูปแบบไม่ถูกต้อง ${result.skipped} รายการ")
+            AlertDialog.Builder(this).setTitle("นำเข้าตาราง").setMessage(msg).setPositiveButton("ตกลง", null).show()
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("นำเข้าตาราง")
+            .setMessage("พบ ${result.profiles.size} ชุด $n รายการ: ${result.profiles.keys.joinToString(", ")}")
+            .setPositiveButton("แทนที่ทั้งหมด") { _, _ -> finish(true) }
+            .setNeutralButton("เพิ่มเป็นชุดใหม่") { _, _ -> finish(false) }
             .setNegativeButton("ยกเลิก", null)
             .show()
     }

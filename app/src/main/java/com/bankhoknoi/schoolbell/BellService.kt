@@ -38,7 +38,10 @@ class BellService : Service() {
         val data = BellData.load(this)
 
         createChannel(this)
-        val notification = buildNotification(data.soundName(sound))
+        val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty()
+        val notification = buildNotification(
+            if (title.isBlank()) data.soundName(sound) else "$title — ${data.soundName(sound)}"
+        )
         ServiceCompat.startForeground(
             this, NOTIF_ID, notification,
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
@@ -125,6 +128,7 @@ class BellService : Service() {
         const val ACTION_PLAY = "play"
         const val ACTION_STOP = "stop"
         const val EXTRA = "sound"
+        const val EXTRA_TITLE = "title"
         const val NOTIF_ID = 1
         const val ERROR_ID = 2
 
@@ -134,8 +138,9 @@ class BellService : Service() {
             else -> null
         }
 
-        fun play(ctx: Context, sound: String) {
-            val i = Intent(ctx, BellService::class.java).setAction(ACTION_PLAY).putExtra(EXTRA, sound)
+        fun play(ctx: Context, sound: String, title: String = "") {
+            val i = Intent(ctx, BellService::class.java).setAction(ACTION_PLAY)
+                .putExtra(EXTRA, sound).putExtra(EXTRA_TITLE, title)
             ContextCompat.startForegroundService(ctx, i)
         }
 

@@ -14,7 +14,7 @@ class BellReceiver : BroadcastReceiver() {
         // ถ้าช้าเกิน 1 นาที (เช่น เครื่องเพิ่งเปิด) ไม่ต้องดังย้อนหลัง
         if (sound != null && late < 60_000) {
             try {
-                BellService.play(context, sound)
+                BellService.play(context, sound, intent.getStringExtra(Scheduler.EXTRA_NAME) ?: "")
             } catch (e: Exception) {
                 // บางเครื่องห้ามเริ่ม service จากเบื้องหลัง -> ข้ามไป แต่ยังตั้งครั้งถัดไป
             }

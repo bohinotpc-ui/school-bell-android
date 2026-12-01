@@ -7,7 +7,22 @@ import java.util.Calendar
 import java.util.Locale
 
 /** วันใช้เลข 0=จันทร์ ... 6=อาทิตย์ (เหมือนโปรแกรมบน Windows) */
-data class BellEntry(var time: String, var sound: String, var days: MutableList<Int>)
+data class BellEntry(
+    var time: String,
+    var sound: String,
+    var days: MutableList<Int>,
+    var name: String = "",
+) {
+    fun title(): String = if (name.isBlank()) time else "$time  $name"
+}
+
+/** ผลการอ่านไฟล์ตารางที่นำเข้า */
+class ImportResult(
+    val profiles: LinkedHashMap<String, MutableList<BellEntry>>,
+    val active: String?,
+    val skipped: Int,
+    val missingSounds: Set<String>,
+)
 
 data class SoundItem(val ref: String, val name: String)
 
@@ -52,6 +67,97 @@ class BellData(
         return best
     }
 
+    /** ชื่อไฟล์เสียงแบบที่โปรแกรม Windows ใช้ (เสียงในแอป = school_bell.wav / chime.wav) */
+    fun portableSound(ref: String): String = when (ref) {
+        BUILTIN_BELL -> "school_bell.wav"
+        BUILTIN_CHIME -> "chime.wav"
+        else -> sounds.firstOrNull { it.ref == ref }?.name ?: "school_bell.wav"
+    }
+
+    /** ส่งออกตารางทุกชุด เป็น JSON รูปแบบเดียวกับโปรแกรม Windows */
+    fun toPortableJson(): String {
+        val root = JSONObject()
+        root.put("format", 2)
+        root.put("app", "school-bell")
+        root.put("exported_from", "android")
+        root.put("exported_at", java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(java.util.Date()))
+        root.put("active", active)
+        root.put("volume", volume)
+        val pr = JSONObject()
+        for ((pname, list) in profiles) {
+            val arr = JSONArray()
+            for (e in list.sortedBy { it.time }) {
+                arr.put(JSONObject().apply {
+                    put("time", e.time)
+                    put("sound", portableSound(e.sound))
+                    put("days", JSONArray(e.days.sorted()))
+                    put("name", e.name)
+                })
+            }
+            pr.put(pname, arr)
+        }
+        root.put("profiles", pr)
+        return root.toString(2)
+    }
+
+    /** แปลงชื่อไฟล์เสียงจากไฟล์ที่นำเข้า เป็นเสียงในเครื่องนี้ */
+    fun resolveSound(name: String, missing: MutableSet<String>): String {
+        val n = name.trim()
+        return when {
+            n.startsWith("builtin:") && BUILTINS.any { it.ref == n } -> n
+            n.equals("school_bell.wav", true) -> BUILTIN_BELL
+            n.equals("chime.wav", true) -> BUILTIN_CHIME
+            else -> sounds.firstOrNull { it.name.equals(n, true) }?.ref
+                ?: run { missing.add(n); BUILTIN_BELL }
+        }
+    }
+
+    fun parsePortable(text: String): ImportResult {
+        val root = JSONObject(text)
+        val missing = linkedSetOf<String>()
+        var skipped = 0
+        val out = LinkedHashMap<String, MutableList<BellEntry>>()
+
+        fun parseEntry(o: JSONObject?): BellEntry? {
+            if (o == null) return null
+            val t = normalizeTime(o.optString("time")) ?: return null
+            val rawSound = o.optString("sound").ifBlank { return null }
+            val days = mutableListOf<Int>()
+            val da = o.optJSONArray("days")
+            if (da == null) days.addAll(ALL_DAYS) else for (i in 0 until da.length()) {
+                val d = da.optInt(i, -1)
+                if (d in 0..6 && d !in days) days.add(d)
+            }
+            if (days.isEmpty()) return null
+            return BellEntry(t, resolveSound(rawSound, missing), days.sorted().toMutableList(),
+                o.optString("name", "").trim().take(60))
+        }
+
+        val pr = root.optJSONObject("profiles")
+        if (pr == null) {
+            // รูปแบบเดิมของโปรแกรม Windows: {"08:00": "boo.mp3"} -> ดังทุกวัน
+            val list = mutableListOf<BellEntry>()
+            for (k in root.keys()) {
+                val e = parseEntry(JSONObject().put("time", k).put("sound", root.optString(k)))
+                if (e != null) list.add(e) else skipped++
+            }
+            out[DEFAULT_PROFILE] = list
+        } else {
+            for (pname in pr.keys()) {
+                val arr = pr.optJSONArray(pname) ?: continue
+                val list = mutableListOf<BellEntry>()
+                for (i in 0 until arr.length()) {
+                    val e = parseEntry(arr.optJSONObject(i))
+                    if (e != null) list.add(e) else skipped++
+                }
+                list.sortBy { it.time }
+                out[pname.trim().ifBlank { DEFAULT_PROFILE }] = list
+            }
+        }
+        val act = root.optString("active", "").takeIf { it in out }
+        return ImportResult(out, act, skipped, missing)
+    }
+
     fun save(ctx: Context) {
         sortEntries()
         val root = JSONObject()
@@ -66,6 +172,7 @@ class BellData(
                     put("time", e.time)
                     put("sound", e.sound)
                     put("days", JSONArray(e.days.sorted()))
+                    put("name", e.name)
                 })
             }
             pr.put(name, arr)
@@ -98,6 +205,16 @@ class BellData(
         fun formatTime(h: Int, m: Int, s: Int): String =
             String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
 
+        /** รับ "8:00", "08:30:00", "8.30" -> "08:00:00" (null ถ้าไม่ถูกต้อง) */
+        fun normalizeTime(raw: String): String? {
+            val p = raw.trim().replace('.', ':').split(":")
+            if (p.size !in 2..3) return null
+            val n = p.map { it.trim().toIntOrNull() ?: return null }
+            val h = n[0]; val m = n[1]; val s = if (n.size == 3) n[2] else 0
+            if (h !in 0..23 || m !in 0..59 || s !in 0..59) return null
+            return formatTime(h, m, s)
+        }
+
         fun daysText(days: List<Int>): String {
             val d = days.sorted()
             return when (d) {
@@ -126,7 +243,7 @@ class BellData(
                         val o = arr.getJSONObject(i)
                         val da = o.getJSONArray("days")
                         val days = MutableList(da.length()) { da.getInt(it) }
-                        list.add(BellEntry(o.getString("time"), o.getString("sound"), days))
+                        list.add(BellEntry(o.getString("time"), o.getString("sound"), days, o.optString("name", "")))
                     }
                     profiles[name] = list
                 }

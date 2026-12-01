@@ -9,6 +9,9 @@ copyright©2026 โรงเรียนบ้านโคกน้อย
  - มีตารางเวลาได้หลายชุด (เช่น วันปกติ / วันสอบ) สลับชุดที่ใช้งานได้
  - ปรับระดับเสียงได้ และแก้ไขรายการเวลาได้โดยไม่ต้องลบก่อน
  - แสดงเวลาที่ออดจะดังครั้งถัดไป
+ - ตั้งชื่อให้แต่ละเวลาได้ (เช่น เข้าแถว, คาบ 1) และแสดงความยาวของไฟล์เสียง
+ - ส่งออก/นำเข้าตาราง ใช้ไฟล์เดียวกับแอป Android ได้
+ - เปิดพร้อม Windows ได้, ปิดหน้าต่างแล้วย่อไปไว้ที่มุมจอ (system tray), เปิดซ้ำ 2 ตัวไม่ได้
 
 ความทนทาน (แก้จากเวอร์ชันเดิม)
  - เธรดตรวจเวลาไม่ตายเมื่อเกิด error, ไม่แตะหน้าจอจากเธรดเบื้องหลัง (ส่งงานผ่านคิว)
@@ -31,6 +34,8 @@ import json
 import glob
 import traceback
 import queue
+import socket
+import tempfile
 from datetime import datetime, timedelta
 
 APP_VERSION = "2.0"
@@ -55,6 +60,41 @@ ALL_DAYS = [0, 1, 2, 3, 4, 5, 6]
 data_lock = threading.Lock()
 mixer_ready = False
 bell_queue = queue.Queue()      # เธรดตรวจเวลาส่งงานมาให้เธรดหลักผ่านคิวนี้
+ui_queue = queue.Queue()        # คำสั่งจากไอคอนมุมจอ / โปรแกรมตัวที่สอง -> เธรดหลัก
+IS_WINDOWS = sys.platform == "win32"
+START_MINIMIZED = "--minimized" in sys.argv
+INSTANCE_PORT = 47321           # ใช้กันเปิดโปรแกรมซ้ำ 2 ตัว (ออดจะดังซ้อน)
+
+
+def ensure_single_instance():
+    """ถ้ามีโปรแกรมเปิดอยู่แล้ว: บอกตัวเดิมให้แสดงหน้าต่าง แล้วปิดตัวเอง"""
+    try:
+        with socket.create_connection(("127.0.0.1", INSTANCE_PORT), timeout=0.5) as c:
+            c.sendall(b"SHOW")
+        sys.exit(0)
+    except OSError:
+        pass
+    try:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", INSTANCE_PORT))
+        srv.listen(2)
+    except OSError:
+        return None
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    if conn.recv(16).startswith(b"SHOW"):
+                        ui_queue.put("show")
+            except OSError:
+                return
+    threading.Thread(target=serve, daemon=True).start()
+    return srv
+
+
+_instance_socket = ensure_single_instance()
 
 
 def log_error(msg):
@@ -184,7 +224,7 @@ def stop_bell():
 #   "active": "วันปกติ",
 #   "volume": 80,
 #   "profiles": {
-#     "วันปกติ": [ {"time": "08:00:00", "sound": "boo.mp3", "days": [0,1,2,3,4]} ],
+#     "วันปกติ": [ {"time": "08:00:00", "sound": "boo.mp3", "days": [0,1,2,3,4], "name": "คาบ 1"} ],
 #     "วันสอบ":  [ ... ]
 #   }
 # }
@@ -239,8 +279,9 @@ def clean_entries(raw_list, profile_name):
         t = normalize_time(item.get("time", ""))
         snd = item.get("sound")
         days = normalize_days(item.get("days", ALL_DAYS))
+        name = str(item.get("name") or "").strip()[:60]
         if t and isinstance(snd, str) and snd.strip() and days:
-            entries.append({"time": t, "sound": snd.strip(), "days": days})
+            entries.append({"time": t, "sound": snd.strip(), "days": days, "name": name})
         else:
             skipped.append(str(item.get("time", item)))
     if skipped:
@@ -266,7 +307,13 @@ def load_data():
         log_error(f"อ่าน schedule.json ไม่ได้: {e} -> สำรองไว้ที่ {backup}")
         load_warnings.append(f"ไฟล์ตารางเวลาเสีย อ่านไม่ได้\nได้สำรองไฟล์เดิมไว้ที่: {os.path.basename(backup)}")
         return empty_data()
+    return parse_raw(raw)
 
+
+def parse_raw(raw):
+    """แปลงข้อมูล JSON (รูปแบบใหม่, รูปแบบเดิม หรือไฟล์ที่ส่งออกจาก Android) เป็นข้อมูลของโปรแกรม"""
+    if not isinstance(raw, dict):
+        raise ValueError("รูปแบบไฟล์ไม่ใช่ตารางเวลา")
     # ---- รูปแบบเดิม {"08:00": "boo.mp3"} -> แปลงเป็นชุด "วันปกติ" ดังทุกวัน (เหมือนเดิม)
     if "profiles" not in raw:
         old_list = [{"time": k, "sound": v, "days": ALL_DAYS} for k, v in raw.items()]
@@ -333,6 +380,49 @@ def get_sound_files():
     return files if files else [NO_SOUND]
 
 
+_duration_cache = {}
+
+
+def sound_duration(sound_file):
+    """ความยาวไฟล์เสียงเป็นวินาที (None ถ้าอ่านไม่ได้) จำค่าไว้ตามขนาด/เวลาแก้ไขไฟล์"""
+    p = sound_path(sound_file)
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    key = (p, st.st_mtime, st.st_size)
+    if key in _duration_cache:
+        return _duration_cache[key]
+    length = None
+    try:
+        import mutagen
+        m = mutagen.File(p)
+        if m is not None and getattr(m, "info", None) and m.info.length:
+            length = float(m.info.length)
+    except Exception:
+        pass
+    if length is None and mixer_ready:
+        try:
+            length = pygame.mixer.Sound(p).get_length()
+        except Exception:
+            pass
+    _duration_cache[key] = length
+    return length
+
+
+def fmt_duration(sec):
+    if sec is None:
+        return "?"
+    sec = int(round(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def entry_title(e):
+    return f"{e['time']}  {e['name']}" if e.get("name") else e["time"]
+
+
 def find_next_bell():
     """หาออดครั้งถัดไปในชุดที่ใช้งาน คืนค่า (datetime, entry) หรือ None"""
     now = datetime.now().replace(microsecond=0)
@@ -368,7 +458,7 @@ def check_time():
                 lt = time.localtime(ts)
                 key = time.strftime("%H:%M:%S", lt)
                 with data_lock:
-                    hits = [e["sound"] for e in active_entries()
+                    hits = [dict(e) for e in active_entries()
                             if e["time"] == key and lt.tm_wday in e["days"]]
                 if hits:
                     bell_queue.put(hits[0])          # ให้เธรดหลักเป็นคนเล่นเสียง
@@ -380,23 +470,52 @@ def check_time():
         time.sleep(1.02 - (time.time() % 1))        # หลับจนถึงต้นวินาทีถัดไป
 
 
+ringing_text = ""
+_quitting = False
+
+
+def show_ringing(e):
+    global ringing_text
+    ringing_text = f"{entry_title(e)}" if e.get("name") else f"{e['time']} ({e['sound']})"
+
+
 def tick_clock():
     """ทำงานในเธรดหลัก: เล่นออดที่เธรดตรวจเวลาส่งมา และอัปเดตนาฬิกา/สถานะ"""
     try:
         while True:
             try:
-                sound = bell_queue.get_nowait()
+                e = bell_queue.get_nowait()
             except queue.Empty:
                 break
-            play_bell(sound, show_error=True)
+            if play_bell(e["sound"], show_error=True):
+                show_ringing(e)
     except Exception:
         log_error("play from queue error:\n" + traceback.format_exc())
+
+    try:
+        while True:
+            try:
+                cmd = ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            handle_ui_command(cmd)
+    except Exception:
+        log_error("ui command error:\n" + traceback.format_exc())
+    if _quitting:
+        return
 
     try:
         now = datetime.now()
         label_time.configure(text=now.strftime("%H:%M:%S"))
         label_date.configure(text=f"วัน{['จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์', 'อาทิตย์'][now.weekday()]}")
-        if mixer_ready:
+        busy = False
+        try:
+            busy = mixer_ready and pygame.mixer.music.get_busy()
+        except Exception:
+            pass
+        if busy and ringing_text:
+            label_status.configure(text=f"♪ กำลังดัง: {ringing_text}", text_color="#8E44AD")
+        elif mixer_ready:
             label_status.configure(text="● ระบบเสียงพร้อม", text_color="#27AE60")
         else:
             label_status.configure(text="● ระบบเสียงไม่พร้อม (ตรวจสอบลำโพง)", text_color="#E74C3C")
@@ -410,9 +529,12 @@ def tick_clock():
                 day_label = "พรุ่งนี้"
             else:
                 day_label = "วัน" + ["จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์"][when.weekday()]
-            label_next.configure(text=f"ออดครั้งถัดไป:  {day_label}  {when:%H:%M:%S}   ({e['sound']})")
+            nm = f"  {e['name']}" if e.get("name") else ""
+            label_next.configure(text=f"ออดครั้งถัดไป:  {day_label}  {when:%H:%M:%S}{nm}   ({e['sound']})")
+            set_tray_title(f"ระบบออด — ถัดไป {day_label} {when:%H:%M:%S}{nm}")
         else:
             label_next.configure(text="ออดครั้งถัดไป:  ไม่มีรายการ")
+            set_tray_title("ระบบออด — ไม่มีรายการ")
     except Exception:
         log_error("tick_clock error:\n" + traceback.format_exc())
     root.after(200, tick_clock)
@@ -766,7 +888,8 @@ def save_entry():
                 "กดปุ่ม แก้ไข ที่รายการเดิมถ้าต้องการเปลี่ยน")
             return
 
-    new_item = {"time": new_time, "sound": sound, "days": days}
+    new_item = {"time": new_time, "sound": sound, "days": days,
+                "name": entry_name.get().strip()[:60]}
     with data_lock:
         lst = active_entries()
         if editing_entry is not None and editing_entry in lst:
@@ -784,15 +907,19 @@ def start_edit(entry):
     global editing_entry
     editing_entry = entry
     entry_time.set(entry["time"])
+    entry_name.delete(0, "end")
+    if entry.get("name"):
+        entry_name.insert(0, entry["name"])
     files = get_sound_files()
     if entry["sound"] not in files:
         files = [entry["sound"]] + [f for f in files if f != NO_SOUND]
     combo_sound.configure(values=files)
     combo_sound.set(entry["sound"])
+    update_sound_length()
     set_days(entry["days"])
     btn_add.configure(text="บันทึก", fg_color="#8E44AD", hover_color="#6C3483")
     btn_cancel.grid()
-    label_mode.configure(text=f"กำลังแก้ไขเวลา {entry['time']}")
+    label_mode.configure(text=f"กำลังแก้ไข {entry_title(entry)}")
     update_schedule_list()
 
 
@@ -800,6 +927,7 @@ def cancel_edit():
     global editing_entry
     editing_entry = None
     entry_time.set("08:00:00")
+    entry_name.delete(0, "end")
     set_days(WEEKDAYS)
     btn_add.configure(text="+ เพิ่มเวลา", fg_color=default_btn_color, hover_color=default_btn_hover)
     btn_cancel.grid_remove()
@@ -810,7 +938,7 @@ def cancel_edit():
 
 def delete_entry(entry):
     if not messagebox.askyesno("ยืนยันการลบ",
-                               f"ลบเวลา {entry['time']} ({days_text(entry['days'])}) ?"):
+                               f"ลบเวลา {entry_title(entry)} ({days_text(entry['days'])}) ?"):
         return
     with data_lock:
         lst = active_entries()
@@ -827,6 +955,15 @@ def refresh_sounds():
     current = combo_sound.get()
     combo_sound.configure(values=files)
     combo_sound.set(current if current in files else files[0])
+    update_sound_length()
+
+
+def update_sound_length(*_):
+    s = combo_sound.get()
+    if not s or s == NO_SOUND:
+        label_sound_len.configure(text="")
+    else:
+        label_sound_len.configure(text=f"ยาว {fmt_duration(sound_duration(s))}")
 
 
 # ---------------------------------------------------------------------------
@@ -871,10 +1008,11 @@ def update_schedule_list():
 
         info = ctk.CTkFrame(item_frame, fg_color="transparent")
         info.pack(side="left", padx=10, fill="x", expand=True)
-        ctk.CTkLabel(info, text=f"{e['time']}     วัน: {days_text(e['days'])}",
+        ctk.CTkLabel(info, text=f"{entry_title(e)}     วัน: {days_text(e['days'])}",
                      font=F(15, True), anchor="w").pack(fill="x")
-        ctk.CTkLabel(info, text=f"เสียง: {e['sound']}" + ("" if ok else "   (ไฟล์ใช้ไม่ได้)"),
-                     font=F(13), anchor="w",
+        snd_text = (f"เสียง: {e['sound']}  (ยาว {fmt_duration(sound_duration(e['sound']))})" if ok
+                    else f"เสียง: {e['sound']}   (ไฟล์ใช้ไม่ได้)")
+        ctk.CTkLabel(info, text=snd_text, font=F(13), anchor="w",
                      text_color=None if ok else "#E74C3C").pack(fill="x")
 
         ctk.CTkButton(item_frame, text="ลบ", width=50, font=F(13),
@@ -885,12 +1023,275 @@ def update_schedule_list():
                       command=lambda x=e: start_edit(x)).pack(side="right", padx=3)
         ctk.CTkButton(item_frame, text="ลองฟัง", width=70, font=F(13),
                       fg_color="#2ECC71", hover_color="#27AE60",
-                      command=lambda s=e["sound"]: play_bell(s)).pack(side="right", padx=3)
+                      command=lambda x=e: play_bell(x["sound"]) and show_ringing(x)).pack(side="right", padx=3)
+
+
+# ---------------------------------------------------------------------------
+# ส่งออก / นำเข้าตาราง (ไฟล์ .json ใช้ร่วมกับแอป Android ได้)
+# ---------------------------------------------------------------------------
+def export_schedule():
+    from tkinter import filedialog
+    path = filedialog.asksaveasfilename(
+        title="ส่งออกตารางออด", defaultextension=".json",
+        initialfile=f"ตารางออด-{datetime.now():%Y-%m-%d}.json",
+        filetypes=[("ไฟล์ตารางออด (.json)", "*.json")])
+    if not path:
+        return
+    with data_lock:
+        out = {
+            "format": 2,
+            "app": "school-bell",
+            "exported_at": datetime.now().isoformat(timespec="seconds"),
+            "exported_from": "windows",
+            "active": app_data["active"],
+            "volume": app_data["volume"],
+            "profiles": {n: sorted(l, key=lambda e: e["time"]) for n, l in app_data["profiles"].items()},
+        }
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        messagebox.showerror("ส่งออกไม่สำเร็จ", str(e))
+        return
+    used = sorted({e["sound"] for l in out["profiles"].values() for e in l})
+    n = sum(len(l) for l in out["profiles"].values())
+    messagebox.showinfo(
+        "ส่งออกแล้ว",
+        f"บันทึกตาราง {len(out['profiles'])} ชุด {n} รายการ ไว้ที่\n{path}\n\n"
+        "นำไฟล์นี้ไปกด \"นำเข้าตาราง\" ในเครื่องอื่นหรือในแอป Android ได้\n"
+        "อย่าลืมคัดลอกไฟล์เสียงที่ใช้ไปด้วย:\n" + ", ".join(used))
+
+
+def unique_profile_name(name):
+    if name not in app_data["profiles"]:
+        return name
+    i = 2
+    while f"{name} ({i})" in app_data["profiles"]:
+        i += 1
+    return f"{name} ({i})"
+
+
+def import_schedule():
+    from tkinter import filedialog
+    path = filedialog.askopenfilename(title="นำเข้าตารางออด",
+                                      filetypes=[("ไฟล์ตารางออด (.json)", "*.json"), ("ทุกไฟล์", "*.*")])
+    if not path:
+        return
+    before = len(load_warnings)
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            incoming = parse_raw(json.load(f))
+    except Exception as e:
+        messagebox.showerror("นำเข้าไม่สำเร็จ", f"อ่านไฟล์ไม่ได้ หรือไม่ใช่ไฟล์ตารางออด\n{e}")
+        return
+    skipped = load_warnings[before:]
+    del load_warnings[before:]
+    incoming.pop("_migrated", None)
+    profiles = incoming["profiles"]
+    n = sum(len(l) for l in profiles.values())
+    if n == 0:
+        messagebox.showwarning("นำเข้าตาราง", "ไฟล์นี้ไม่มีรายการเวลา")
+        return
+
+    ans = messagebox.askyesnocancel(
+        "นำเข้าตาราง",
+        f"พบ {len(profiles)} ชุด {n} รายการ: " + ", ".join(profiles) + "\n\n"
+        "กด Yes  = แทนที่ตารางทั้งหมดในเครื่องนี้\n"
+        "กด No   = เพิ่มเป็นชุดเพิ่มเติม (ตารางเดิมยังอยู่)\n"
+        "กด Cancel = ยกเลิก")
+    if ans is None:
+        return
+    cancel_edit()
+    with data_lock:
+        if ans:
+            app_data["profiles"] = profiles
+            app_data["active"] = incoming["active"]
+        else:
+            for name, lst in profiles.items():
+                app_data["profiles"][unique_profile_name(name)] = lst
+    save_data()
+    refresh_profile_menu()
+    refresh_sounds()
+    update_schedule_list()
+
+    missing = sorted({e["sound"] for l in profiles.values() for e in l if not sound_ok(e["sound"])})
+    msg = f"นำเข้า {n} รายการแล้ว"
+    if missing:
+        msg += ("\n\nยังไม่มีไฟล์เสียงเหล่านี้ในโฟลเดอร์โปรแกรม (รายการจะขึ้นสีแดง):\n" + "\n".join(missing) +
+                f"\n\nให้คัดลอกไฟล์มาไว้ที่\n{BASE_DIR}\nแล้วกด \"รีเฟรชไฟล์\"")
+    if skipped:
+        msg += "\n\n" + "\n".join(skipped)
+    messagebox.showinfo("นำเข้าตาราง", msg)
+
+
+# ---------------------------------------------------------------------------
+# ไอคอนมุมจอ (system tray) และเปิดพร้อม Windows
+# ---------------------------------------------------------------------------
+tray_icon = None
+_tray_title = ""
+_tray_hint_shown = False
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "SchoolBellBanKhokNoi"
+
+
+def bell_image(size=64):
+    from PIL import Image, ImageDraw
+    S = size * 4
+    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.ellipse([0, 0, S - 1, S - 1], fill=(30, 136, 229, 255))
+    c, w = S / 2, S * 0.30
+    d.pieslice([c - w, S * 0.22, c + w, S * 0.22 + 2 * w], 180, 360, fill="white")
+    d.rectangle([c - w, S * 0.22 + w - 1, c + w, S * 0.66], fill="white")
+    d.polygon([(c - w, S * 0.62), (c - w * 1.25, S * 0.70), (c + w * 1.25, S * 0.70), (c + w, S * 0.62)], fill="white")
+    d.ellipse([c - S * 0.07, S * 0.70, c + S * 0.07, S * 0.82], fill="white")
+    d.ellipse([c - S * 0.04, S * 0.16, c + S * 0.04, S * 0.25], fill="white")
+    return im.resize((size, size), Image.LANCZOS)
+
+
+def set_window_icon():
+    if not IS_WINDOWS:
+        return
+    try:
+        ico = os.path.join(tempfile.gettempdir(), "school_bell_icon.ico")
+        bell_image(256).save(ico, sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
+        root.iconbitmap(ico)
+    except Exception as e:
+        log_error(f"ตั้งไอคอนหน้าต่างไม่ได้: {e}")
+
+
+def start_tray():
+    """สร้างไอคอนที่มุมจอ คืนค่า True ถ้าสำเร็จ"""
+    global tray_icon
+    try:
+        import pystray
+        menu = pystray.Menu(
+            pystray.MenuItem("เปิดหน้าต่าง", lambda: ui_queue.put("show"), default=True),
+            pystray.MenuItem("หยุดเสียง", lambda: ui_queue.put("stop")),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("ออกจากโปรแกรม (ออดจะไม่ดัง)", lambda: ui_queue.put("quit")),
+        )
+        for title in ("ระบบออดโรงเรียน", "School Bell"):    # บางระบบใช้ชื่อภาษาไทยไม่ได้
+            try:
+                icon = pystray.Icon("school_bell", bell_image(64), title, menu)
+                icon.run_detached()
+                tray_icon = icon
+                return True
+            except Exception as e:
+                log_error(f"สร้างไอคอนมุมจอ ({title}) ไม่ได้: {e}")
+        return False
+    except Exception as e:
+        tray_icon = None
+        log_error(f"สร้างไอคอนมุมจอไม่ได้: {e}")
+        return False
+
+
+def set_tray_title(text):
+    global _tray_title
+    if tray_icon is not None and text != _tray_title:
+        _tray_title = text
+        try:
+            tray_icon.title = text[:120]
+        except Exception:
+            pass
+
+
+def show_window():
+    root.deiconify()
+    root.lift()
+    root.attributes("-topmost", True)
+    root.after(300, lambda: root.attributes("-topmost", False))
+    root.focus_force()
+
+
+def hide_to_tray():
+    global _tray_hint_shown
+    root.withdraw()
+    if not _tray_hint_shown and tray_icon is not None:
+        _tray_hint_shown = True
+        try:
+            tray_icon.notify("โปรแกรมยังทำงานอยู่ ออดจะดังตามเวลา\nดับเบิลคลิกไอคอนรูประฆังที่มุมจอเพื่อเปิดหน้าต่าง",
+                             "ระบบออดโรงเรียน")
+        except Exception:
+            pass
+
+
+def handle_ui_command(cmd):
+    if cmd == "show":
+        show_window()
+    elif cmd == "stop":
+        stop_bell()
+    elif cmd == "quit":
+        quit_app()
+
+
+def startup_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --minimized'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(pyw):
+        pyw = sys.executable
+    return f'"{pyw}" "{os.path.abspath(__file__)}" --minimized'
+
+
+def get_startup():
+    if not IS_WINDOWS:
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, RUN_NAME)[0]
+    except OSError:
+        return None
+
+
+def set_startup(on):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, startup_command())
+        else:
+            try:
+                winreg.DeleteValue(k, RUN_NAME)
+            except FileNotFoundError:
+                pass
+
+
+def on_startup_switch():
+    try:
+        set_startup(bool(startup_var.get()))
+    except Exception as e:
+        messagebox.showerror("ตั้งค่าไม่สำเร็จ", f"ตั้งค่าเปิดพร้อม Windows ไม่ได้\n{e}")
+        startup_var.set(get_startup() is not None)
+
+
+def refresh_startup_path():
+    """ถ้าเปิดพร้อม Windows ไว้ แต่ย้ายโฟลเดอร์โปรแกรม -> อัปเดตตำแหน่งใหม่ให้"""
+    cur = get_startup()
+    if cur is not None and cur != startup_command():
+        try:
+            set_startup(True)
+        except Exception as e:
+            log_error(f"อัปเดตตำแหน่งเปิดพร้อม Windows ไม่ได้: {e}")
+
+
+def quit_app():
+    global _quitting
+    _quitting = True
+    stop_bell()
+    if tray_icon is not None:
+        try:
+            tray_icon.stop()
+        except Exception:
+            pass
+    root.destroy()
 
 
 def on_close():
-    stop_bell()
-    root.destroy()
+    if tray_icon is not None:
+        hide_to_tray()           # ปิดหน้าต่าง = ย่อไปไว้ที่มุมจอ ออดยังดังตามปกติ
+    elif messagebox.askyesno("ปิดโปรแกรม", "ปิดโปรแกรมแล้วออดจะไม่ดัง\nต้องการปิดจริงหรือไม่?"):
+        quit_app()
 
 
 # ---------------------------------------------------------------------------
@@ -901,8 +1302,8 @@ ctk.set_default_color_theme("blue")
 
 root = ctk.CTk()
 root.title(f"ระบบออดโรงเรียนอัตโนมัติ version {APP_VERSION}")
-root.geometry("620x720")
-root.minsize(620, 600)
+root.geometry("620x740")
+root.minsize(620, 620)
 root.protocol("WM_DELETE_WINDOW", on_close)
 pick_thai_font()
 
@@ -948,7 +1349,8 @@ label_mode.grid(row=0, column=2, columnspan=2, padx=10, pady=(8, 0), sticky="w")
 entry_time = TimeInput(frame_input, "08:00:00", on_enter=lambda: save_entry())
 entry_time.grid(row=1, column=0, padx=10, pady=6)
 
-combo_sound = ctk.CTkComboBox(frame_input, width=165, font=F(14), dropdown_font=F(14))
+combo_sound = ctk.CTkComboBox(frame_input, width=165, font=F(14), dropdown_font=F(14),
+                              command=update_sound_length)
 combo_sound.grid(row=1, column=1, padx=10, pady=6)
 
 btn_add = ctk.CTkButton(frame_input, text="+ เพิ่มเวลา", font=F(14, True), width=110, command=save_entry)
@@ -961,9 +1363,20 @@ btn_cancel = ctk.CTkButton(frame_input, text="ยกเลิก", font=F(13), w
 btn_cancel.grid(row=1, column=3, padx=4, pady=6, sticky="w")
 btn_cancel.grid_remove()
 
+# ชื่อรายการ + ความยาวเสียง
+frame_name = ctk.CTkFrame(frame_input, fg_color="transparent")
+frame_name.grid(row=2, column=0, columnspan=4, padx=6, pady=(0, 2), sticky="we")
+ctk.CTkLabel(frame_name, text="ชื่อ:", font=F(14)).pack(side="left", padx=(4, 6))
+entry_name = ctk.CTkEntry(frame_name, width=300, font=F(14),
+                          placeholder_text="เช่น เข้าแถว, คาบ 1, พักกลางวัน (ไม่บังคับ)")
+entry_name.pack(side="left")
+entry_name.bind("<Return>", lambda e: save_entry())
+label_sound_len = ctk.CTkLabel(frame_name, text="", font=F(13), text_color="#2874A6")
+label_sound_len.pack(side="right", padx=(4, 10))
+
 # วันที่ให้ดัง
 frame_days = ctk.CTkFrame(frame_input, fg_color="transparent")
-frame_days.grid(row=2, column=0, columnspan=4, padx=6, pady=(2, 4), sticky="w")
+frame_days.grid(row=3, column=0, columnspan=4, padx=6, pady=(2, 4), sticky="w")
 ctk.CTkLabel(frame_days, text="วันที่ดัง:", font=F(14)).pack(side="left", padx=(4, 6))
 day_vars = []
 for i, name in enumerate(DAY_NAMES):
@@ -980,7 +1393,7 @@ ctk.CTkButton(frame_days, text="ทุกวัน", width=48, height=24, font=F
 
 # ปุ่มอื่น ๆ และระดับเสียง
 frame_tools = ctk.CTkFrame(frame_input, fg_color="transparent")
-frame_tools.grid(row=3, column=0, columnspan=4, padx=6, pady=(2, 8), sticky="we")
+frame_tools.grid(row=4, column=0, columnspan=4, padx=6, pady=(2, 8), sticky="we")
 ctk.CTkButton(frame_tools, text="รีเฟรชไฟล์", font=F(12), width=100,
               fg_color="#F39C12", hover_color="#D68910",
               command=lambda: (refresh_sounds(), update_schedule_list())).pack(side="left", padx=4)
@@ -1002,7 +1415,17 @@ ctk.CTkLabel(frame_footer, text="copyright©2026โรงเรียนบ้�
              font=F(12, True), text_color="gray").pack(side="right", padx=20)
 
 # ---- รายการเวลา
-ctk.CTkLabel(root, text="รายการตารางเวลา", font=F(16, True)).pack(anchor="w", padx=20, pady=(6, 0))
+frame_list_head = ctk.CTkFrame(root, fg_color="transparent")
+frame_list_head.pack(fill="x", padx=20, pady=(6, 0))
+ctk.CTkLabel(frame_list_head, text="รายการตารางเวลา", font=F(16, True)).pack(side="left")
+ctk.CTkButton(frame_list_head, text="นำเข้าตาราง", width=90, height=26, font=F(12),
+              fg_color="#16A085", hover_color="#117A65", command=import_schedule).pack(side="right", padx=(4, 0))
+ctk.CTkButton(frame_list_head, text="ส่งออกตาราง", width=90, height=26, font=F(12),
+              fg_color="#16A085", hover_color="#117A65", command=export_schedule).pack(side="right", padx=4)
+startup_var = ctk.BooleanVar(value=get_startup() is not None)
+if IS_WINDOWS:
+    ctk.CTkSwitch(frame_list_head, text="เปิดพร้อม Windows", variable=startup_var, font=F(12),
+                  command=on_startup_switch, switch_width=34, switch_height=16).pack(side="right", padx=8)
 scrollable_frame = ctk.CTkScrollableFrame(root, width=560, height=180)
 scrollable_frame.pack(pady=(4, 6), padx=20, fill="both", expand=True)
 
@@ -1023,6 +1446,15 @@ if app_data.pop("_migrated", False):
 
 if load_warnings:
     root.after(300, lambda: messagebox.showinfo("แจ้งเตือน", "\n\n".join(load_warnings)))
+
+set_window_icon()
+refresh_startup_path()
+tray_ok = start_tray()
+if START_MINIMIZED:
+    if tray_ok:
+        root.withdraw()
+    else:
+        root.iconify()
 
 tick_clock()
 time_thread = threading.Thread(target=check_time, daemon=True)
